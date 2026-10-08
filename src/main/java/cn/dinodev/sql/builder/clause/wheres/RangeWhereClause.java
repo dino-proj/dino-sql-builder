@@ -6,6 +6,7 @@ package cn.dinodev.sql.builder.clause.wheres;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import cn.dinodev.sql.Logic;
 import cn.dinodev.sql.Oper;
@@ -23,14 +24,15 @@ import cn.dinodev.sql.utils.SqlBuilderUtils;
 public interface RangeWhereClause<T extends SqlBuilder> extends WhereClauseSupport<T> {
 
   /**
-   * 添加 BETWEEN 区间条件。
+   * 添加 BETWEEN 区间条件，支持时间等 Comparable 类型。
    * 
+   * @param <V> 值类型，必须实现 Comparable 接口
    * @param column 列名
-   * @param start 起始值
+   * @param start 起始值（如 LocalDateTime、LocalDate、Date 等）
    * @param end 结束值
    * @return 构建器本身
    */
-  default T between(final String column, final Number start, final Number end) {
+  default <V extends Comparable<? super V>> T between(final String column, final V start, final V end) {
     if (!Objects.isNull(start)) {
       and(column, Oper.GTE, start);
     }
@@ -55,6 +57,39 @@ public interface RangeWhereClause<T extends SqlBuilder> extends WhereClauseSuppo
       and(column, Oper.LTE, range.getEnd());
     }
     return self();
+  }
+
+  /**
+   * 添加 BETWEEN 区间条件，使用 Supplier 提供区间数组（必须包含两个元素）。
+   * 
+   * <p>使用示例：
+   * <pre>{@code
+   * // 使用数组提供时间范围
+   * builder.between("created_at", () -> new LocalDateTime[] {
+   *     LocalDateTime.of(2024, 1, 1, 0, 0),
+   *     LocalDateTime.of(2024, 12, 31, 23, 59)
+   * });
+   * 
+   * // 使用数组提供数值范围
+   * builder.between("price", () -> new Integer[] {100, 500});
+   * }</pre>
+   * 
+   * @param <V> 值类型，必须实现 Comparable 接口
+   * @param column 列名
+   * @param rangeSupplier 提供包含起始值和结束值的数组的 Supplier，数组必须恰好包含两个元素
+   * @return 构建器本身
+   * @throws IllegalArgumentException 如果数组元素个数不为 2
+   */
+  default <V extends Comparable<? super V>> T between(final String column, final Supplier<V[]> rangeSupplier) {
+    V[] values = rangeSupplier.get();
+    if (values == null || values.length == 0) {
+      return self();
+    }
+    if (values.length != 2) {
+      throw new IllegalArgumentException(
+          "Collection must contain exactly 2 elements for BETWEEN clause, but got " + values.length);
+    }
+    return between(column, values[0], values[1]);
   }
 
   /**
