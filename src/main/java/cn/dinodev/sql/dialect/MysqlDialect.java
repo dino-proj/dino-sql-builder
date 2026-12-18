@@ -3,104 +3,143 @@
 
 package cn.dinodev.sql.dialect;
 
-import java.sql.DatabaseMetaData;
+import java.util.List;
 
-import cn.dinodev.sql.naming.NamingConversition;
-import cn.dinodev.sql.utils.StringUtils;
+import cn.dinodev.sql.LockMode;
+import cn.dinodev.sql.LockWait;
+import cn.dinodev.sql.NullsOrder;
+import cn.dinodev.sql.naming.NamingConversion;
+import cn.dinodev.sql.utils.SqlBuilderUtils;
 
 /**
- * MySQL 数据库方言实现。
- * <p>
- * 提供 MySQL 专用的 SQL 生成与命名转换逻辑。
+ * MySQL 方言。主版本号为 0 时按 MySQL 8.0+ 能力处理。MariaDB 请使用 {@link MariaDBDialect}。
  *
  * @author Cody Lu
  * @since 2022-03-07
  */
-
 public class MysqlDialect implements Dialect {
-  /** 
-   * 方言名称 
-   */
-  private static final String dialectName = "mysql";
 
-  /** 
-   * 命名转换器实例 
-   */
-  private final NamingConversition namingConversitionInstance;
-
-  /** 
-   * 数据库主版本号 
-   */
   private final int majorVersion;
+  private final NamingConversion naming;
 
   /**
-   * 构造函数，创建MySQL数据库方言实例
-   * @param metaData 数据库元数据
-   * @param namingConversition 命名转换策略
+   * 创建 MySQL 方言。
+   *
+   * @param majorVersion 主版本号，0 表示未知（按 8.0+ 处理）
+   * @param naming 命名转换，null 时不转换
    */
-  public MysqlDialect(DatabaseMetaData metaData, NamingConversition namingConversition) {
-    this.namingConversitionInstance = namingConversition;
-    int major = 0;
-    try {
-      major = metaData.getDatabaseMajorVersion();
-    } catch (Exception e) {
-      // 忽略异常，保持默认版本号0
-    }
-    this.majorVersion = major;
+  public MysqlDialect(final int majorVersion, final NamingConversion naming) {
+    this.majorVersion = majorVersion;
+    this.naming = naming == null ? NamingConversion.ofNop() : naming;
   }
 
-  @Override
-  public NamingConversition namingConversition() {
-    return namingConversitionInstance;
+  private boolean before8() {
+    return majorVersion > 0 && majorVersion < 8;
+  }
+
+  /**
+   * @param minimum 最低主版本号
+   * @return 主版本号未知（0）或不低于 minimum 时返回 true
+   */
+  protected final boolean atLeast(final int minimum) {
+    return majorVersion == 0 || majorVersion >= minimum;
   }
 
   @Override
   public String getDialectName() {
-    return dialectName;
+    return "mysql";
   }
 
-  /** 
-   * 获取主版本号
-   * @return 主版本号
-   */
   @Override
   public int getMajorVersion() {
     return majorVersion;
   }
 
   @Override
-  public String limitOffset(int limit, long offset) {
+  public NamingConversion namingConversion() {
+    return naming;
+  }
+
+  @Override
+  public char identifierQuote() {
+    return '`';
+  }
+
+  @Override
+  public String quoteIdentifier(final String name) {
+    return SqlBuilderUtils.quoteIdentifier(name, '`');
+  }
+
+  @Override
+  public String limitOffset(final int limit, final long offset) {
     if (limit > 0) {
       return offset > 0 ? "LIMIT " + limit + " OFFSET " + offset : "LIMIT " + limit;
     }
-    return "";
+    // MySQL 的 OFFSET 必须搭配 LIMIT，使用官方推荐的最大值表示“不限制”
+    return offset > 0 ? "LIMIT 18446744073709551615 OFFSET " + offset : "";
+  }
+
+  /**
+   * MySQL 不支持 {@code NULLS FIRST/LAST}，以 {@code column IS NULL} 排序模拟。
+   */
+  @Override
+  public String makeOrderBy(final String column, final boolean ascending, final NullsOrder nulls) {
+    final String base = column + (ascending ? " ASC" : " DESC");
+    return switch (nulls) {
+      case NULLS_FIRST -> column + " IS NULL DESC, " + base;
+      case NULLS_LAST -> column + " IS NULL ASC, " + base;
+      default -> base;
+    };
   }
 
   @Override
-  public String quoteTableName(String name) {
-    // MySQL表名、字段名建议用反引号包裹
-    return StringUtils.wrapIfMissing(name, '`');
+  public String makeRegexpExpr(final String column) {
+    return column + " REGEXP ?";
   }
 
   @Override
-  public String quoteColumnName(String columnName) {
-    return StringUtils.wrapIfMissing(columnName, '`');
+  public String makeNotRegexpExpr(final String column) {
+    return column + " NOT REGEXP ?";
   }
 
   @Override
-  public String getSequenceNextValSql(String sequenceName) {
-    // MySQL 不支持 sequence
-    throw new UnsupportedOperationException("MySQL does not support sequence.");
+  public String makeStringConcat(final String column) {
+    return "CONCAT(" + column + ", ?)";
   }
 
   @Override
-  public boolean supportSequence() {
-    return false;
+  public String makeStringPrepend(final String column) {
+    return "CONCAT(?, " + column + ")";
   }
 
   @Override
-  public boolean supportUUID() {
-    return true;
+  public String makeLockClause(final LockMode mode, final LockWait wait) {
+    if (before8()) {
+      if (wait != null && wait != LockWait.WAIT) {
+        throw new UnsupportedOperationException("NOWAIT / SKIP LOCKED requires MySQL 8.0+");
+      }
+      return mode == LockMode.FOR_SHARE ? "LOCK IN SHARE MODE" : "FOR UPDATE";
+    }
+    return Dialect.super.makeLockClause(mode, wait);
+  }
+
+  /**
+   * {@code ON DUPLICATE KEY UPDATE col = VALUES(col)}；冲突列由表的唯一键决定，conflictColumns 被忽略。
+   * 冲突时不更新则生成 {@code 第一列 = 第一列}（无副作用，且不会像 {@code INSERT IGNORE} 吞掉其他错误）。
+   */
+  @Override
+  public String makeUpsert(final List<String> insertColumns, final List<String> conflictColumns,
+      final List<String> updateColumns) {
+    final StringBuilder sb = new StringBuilder("ON DUPLICATE KEY UPDATE ");
+    if (updateColumns == null || updateColumns.isEmpty()) {
+      final String first = insertColumns.get(0);
+      return sb.append(first).append(" = ").append(first).toString();
+    }
+    for (int i = 0; i < updateColumns.size(); i++) {
+      final String col = updateColumns.get(i);
+      sb.append(i > 0 ? ", " : "").append(col).append(" = VALUES(").append(col).append(')');
+    }
+    return sb.toString();
   }
 
   @Override
@@ -109,90 +148,47 @@ public class MysqlDialect implements Dialect {
   }
 
   @Override
-  public String getSelectUUIDSql() {
-    return "SELECT UUID()";
+  public String getSequenceNextValSql(final String sequenceName) {
+    throw new UnsupportedOperationException("MySQL does not support sequences");
   }
 
   @Override
   public String getCurrentSchemaSql() {
-    // MySQL 当前 schema 可用 database()
     return "SELECT DATABASE()";
   }
 
   @Override
-  public boolean isCompatible(DatabaseMetaData metaData) {
-    try {
-      String name = metaData.getDatabaseProductName().toLowerCase();
-      return name.contains("mysql") || name.contains("mariadb");
-    } catch (Exception e) {
-      return false;
-    }
-  }
-
-  /**
-   * MySQL 使用 REGEXP 操作符进行正则表达式匹配
-   * <p>
-   * 生成形如: column REGEXP ?
-   * 
-   * @param column 列名
-   * @return 正则表达式匹配的 SQL 表达式
-   */
-  @Override
-  public String makeRegexpExpr(String column) {
-    return column + " REGEXP ?";
-  }
-
-  /**
-   * MySQL 使用 NOT REGEXP 操作符进行正则表达式不匹配
-   * <p>
-   * 生成形如: column NOT REGEXP ?
-   * 
-   * @param column 列名
-   * @return 正则表达式不匹配的 SQL 表达式
-   */
-  @Override
-  public String makeNotRegexpExpr(String column) {
-    return column + " NOT REGEXP ?";
-  }
-
-  /**
-   * 生成字符串拼接表达式。
-   * <p>
-   * MySQL 使用 CONCAT 函数。
-   * 
-   * @param column 列名
-   * @return CONCAT(column, ?)
-   * @since 2026-01-04
-   */
-  @Override
-  public String makeStringConcat(String column) {
-    return "CONCAT(" + column + ", ?)";
-  }
-
-  /**
-   * 生成字符串前置拼接表达式。
-   * <p>
-   * MySQL 使用 CONCAT 函数。
-   * 
-   * @param column 列名
-   * @return CONCAT(?, column)
-   * @since 2026-01-04
-   */
-  @Override
-  public String makeStringPrepend(String column) {
-    return "CONCAT(?, " + column + ")";
-  }
-
-  /**
-   * 返回 JSON 操作方言实例。
-   * <p>
-   * 返回 MySQL 专用的 JsonDialect 实现。
-   * 
-   * @return MySQL JSON 方言实例
-   * @since 2026-01-04
-   */
-  @Override
   public JsonDialect jsonDialect() {
     return MysqlJsonDialect.getInstance();
+  }
+
+  @Override
+  public boolean supportsSequence() {
+    return false;
+  }
+
+  @Override
+  public boolean supportsFullJoin() {
+    return false;
+  }
+
+  @Override
+  public boolean supportsCte() {
+    return atLeast(8);
+  }
+
+  @Override
+  public boolean supportsLeadingWithInInsert() {
+    return false;
+  }
+
+  @Override
+  public boolean supportsUpdateJoin() {
+    return true;
+  }
+
+  @Override
+  public boolean supportsUpdateDeleteLimit() {
+    return true;
   }
 }

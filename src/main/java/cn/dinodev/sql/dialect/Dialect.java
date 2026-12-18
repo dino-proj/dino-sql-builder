@@ -6,275 +6,306 @@ package cn.dinodev.sql.dialect;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Locale;
 
-import cn.dinodev.sql.naming.NamingConversition;
-import cn.dinodev.sql.naming.SnakeNamingConversition;
+import cn.dinodev.sql.LockMode;
+import cn.dinodev.sql.LockWait;
+import cn.dinodev.sql.NullsOrder;
+import cn.dinodev.sql.naming.NamingConversion;
 
 /**
- * 数据库方言接口。
+ * 数据库方言：SQL 语法差异与能力标识。
  * <p>
- * 用于适配不同数据库的 SQL 生成与命名转换逻辑。
+ * 推荐通过 {@link #fromConnection(Connection)} 自动识别，或直接以主版本号构造 {@link MysqlDialect} /
+ * {@link PostgreSQLDialect}。方言实例不可变、线程安全。
  *
  * @author Cody Lu
  * @since 2022-03-07
  */
-
 public interface Dialect {
 
-  /**
-   * 获取命名转换器
-   * @return 命名转换器实例
-   */
-  NamingConversition namingConversition();
+  // ==================== 识别 ====================
 
   /**
-   * 获取方言名称
-   * @return 方言名称字符串
+   * 根据连接自动识别方言（MySQL、MariaDB、PostgreSQL），使用下划线命名转换。
+   *
+   * @param conn JDBC 连接
+   * @return 方言
+   * @throws SQLException 读取元数据失败
+   * @throws UnsupportedOperationException 不支持的数据库
+   */
+  static Dialect fromConnection(final Connection conn) throws SQLException {
+    return of(conn.getMetaData(), NamingConversion.ofSnake());
+  }
+
+  /**
+   * 根据数据库元数据识别方言。
+   *
+   * @param metaData 元数据
+   * @param naming 命名转换
+   * @return 方言
+   * @throws SQLException 读取元数据失败
+   * @throws UnsupportedOperationException 不支持的数据库
+   */
+  static Dialect of(final DatabaseMetaData metaData, final NamingConversion naming) throws SQLException {
+    final String productName = metaData.getDatabaseProductName();
+    final String name = productName == null ? "" : productName.toLowerCase(Locale.ENGLISH);
+    final String version = metaData.getDatabaseProductVersion();
+    final int major = metaData.getDatabaseMajorVersion();
+    if (name.contains("mariadb") || MariaDBDialect.isMariaDbVersion(version)) {
+      final int[] parsed = MariaDBDialect.parseVersion(version);
+      return parsed != null ? new MariaDBDialect(parsed[0], parsed[1], naming)
+          : new MariaDBDialect(major, metaData.getDatabaseMinorVersion(), naming);
+    }
+    if (name.contains("mysql")) {
+      return new MysqlDialect(major, naming);
+    }
+    if (name.contains("postgresql")) {
+      return new PostgreSQLDialect(major, naming);
+    }
+    throw new UnsupportedOperationException("Couldn't determine DB dialect for " + name);
+  }
+
+  /**
+   * @return 方言名称，如 {@code mysql}
    */
   String getDialectName();
 
   /**
-   * 获取主版本号
-   * @return 主版本号
+   * @return 数据库主版本号，0 表示未知（按最新版本能力处理）
    */
-  default int getMajorVersion() {
-    return 0;
+  int getMajorVersion();
+
+  /**
+   * @return 命名转换（构建器不会自动应用，需调用方显式使用）
+   */
+  NamingConversion namingConversion();
+
+  // ==================== 语法 ====================
+
+  /**
+   * 为标识符加引号：按点号分段、转义内嵌引号，{@code *} 与已加引号的部分保持不变。
+   *
+   * @param name 标识符，如 {@code schema.table}
+   * @return 加引号后的标识符
+   */
+  String quoteIdentifier(String name);
+
+  /**
+   * @return 标识符引号字符，MySQL / MariaDB 为 {@code `}，PostgreSQL 为 {@code "}
+   */
+  char identifierQuote();
+
+  /**
+   * 生成 LIMIT / OFFSET 子句。
+   *
+   * @param limit 行数，{@code <= 0} 表示不限制
+   * @param offset 偏移量，{@code <= 0} 表示不偏移
+   * @return SQL 片段；两者都未设置时为空串
+   */
+  String limitOffset(int limit, long offset);
+
+  /**
+   * 生成排序项，默认 {@code column ASC [NULLS FIRST | NULLS LAST]}。
+   *
+   * @param column 列
+   * @param ascending 是否升序
+   * @param nulls NULL 位置
+   * @return 排序项
+   */
+  default String makeOrderBy(final String column, final boolean ascending, final NullsOrder nulls) {
+    final String base = column + (ascending ? " ASC" : " DESC");
+    return nulls == NullsOrder.NONE ? base : base + " " + nulls.getSql();
   }
 
   /**
-   * 字段名加引号（防止关键字冲突）
-   * @param columnName 字段名
-   * @return 加引号后的字段名
+   * 类型转换，默认 {@code CAST(expr AS type)}。
+   *
+   * @param expression 表达式
+   * @param type 目标类型
+   * @return 类型转换表达式
    */
-  String quoteColumnName(String columnName);
+  default String typeCast(final String expression, final String type) {
+    return "CAST(" + expression + " AS " + type + ")";
+  }
 
   /**
-   * 获取当前 schema 的 SQL 语句
+   * @param column 列
+   * @return 正则匹配表达式（含一个占位符）
+   */
+  String makeRegexpExpr(String column);
+
+  /**
+   * @param column 列
+   * @return 正则不匹配表达式（含一个占位符）
+   */
+  String makeNotRegexpExpr(String column);
+
+  /**
+   * @param column 列
+   * @return 文本追加表达式（含一个占位符）
+   */
+  String makeStringConcat(String column);
+
+  /**
+   * @param column 列
+   * @return 文本前插表达式（含一个占位符）
+   */
+  String makeStringPrepend(String column);
+
+  /**
+   * @return 二进制参数占位表达式，默认 {@code ?}
+   */
+  default String makeBinaryTypeCast() {
+    return "?";
+  }
+
+  /**
+   * 行锁子句，默认 {@code FOR UPDATE | FOR SHARE [NOWAIT | SKIP LOCKED]}。
+   *
+   * @param mode 锁模式
+   * @param wait 等待策略
+   * @return 锁子句
+   */
+  default String makeLockClause(final LockMode mode, final LockWait wait) {
+    final String base = mode == LockMode.FOR_SHARE ? "FOR SHARE" : "FOR UPDATE";
+    return switch (wait == null ? LockWait.WAIT : wait) {
+      case NOWAIT -> base + " NOWAIT";
+      case SKIP_LOCKED -> base + " SKIP LOCKED";
+      default -> base;
+    };
+  }
+
+  /**
+   * 生成 upsert 子句（追加在 VALUES / SELECT 之后）。
+   *
+   * @param insertColumns 插入的全部列
+   * @param conflictColumns 冲突判定列
+   * @param updateColumns 冲突时更新的列，为空表示什么都不做
+   * @return upsert 子句
+   */
+  String makeUpsert(List<String> insertColumns, List<String> conflictColumns, List<String> updateColumns);
+
+  // ==================== 函数与元数据 SQL ====================
+
+  /**
+   * @return UUID 生成函数表达式，如 {@code UUID()}
+   */
+  String getUuidFunction();
+
+  /**
+   * @return 查询一个 UUID 的 SQL
+   */
+  default String getSelectUuidSql() {
+    return "SELECT " + getUuidFunction();
+  }
+
+  /**
+   * @param sequenceName 序列名
+   * @return 获取序列下一个值的 SQL
+   * @throws UnsupportedOperationException 不支持序列时抛出
+   */
+  String getSequenceNextValSql(String sequenceName);
+
+  /**
    * @return 查询当前 schema 的 SQL
    */
   String getCurrentSchemaSql();
 
   /**
-   * 检查当前数据库元数据是否兼容该方言
-   * @param metaData 数据库元数据
-   * @return 兼容返回 true，否则 false
+   * @return JSON 方言
    */
-  boolean isCompatible(DatabaseMetaData metaData);
+  JsonDialect jsonDialect();
+
+  // ==================== 能力 ====================
 
   /**
-   * 生成 LIMIT/OFFSET 语句
-   * @param limit 限制条数
-   * @param offset 偏移量
-   * @return SQL 片段
+   * @return 单条语句允许的最大绑定参数数，超过时构建器会提前报错
    */
-  String limitOffset(int limit, long offset);
-
-  /**
-   * 是否支持 UUID 语句
-   * @return 支持返回 true，否则 false
-   */
-  boolean supportUUID();
-
-  /**
-   * 生成查询 UUID 的 SQL 语句
-   * @return 查询 UUID 的 SQL 语句
-   */
-  String getSelectUUIDSql();
-
-  /**
-   * 获取 UUID 生成函数表达式（不含 SELECT）。
-   * <p>
-   * 用于 INSERT/UPDATE 语句中生成 UUID 值。
-   * <p>
-   * 不同数据库的 UUID 生成函数：
-   * <ul>
-   *   <li><b>MySQL</b>: UUID()</li>
-   *   <li><b>PostgreSQL 13+</b>: gen_random_uuid()</li>
-   *   <li><b>PostgreSQL &lt;13</b>: uuid_generate_v4() (需要 uuid-ossp 扩展)</li>
-   * </ul>
-   * 
-   * @return UUID 生成函数表达式
-   */
-  String getUuidFunction();
-
-  /**
-   * 生成查询 sequence 的 SQL 语句
-   * @param sequenceName 序列名称
-   * @return 查询序列的 SQL 语句
-   */
-  String getSequenceNextValSql(String sequenceName);
-
-  /**
-   * 是否支持 sequence
-   * @return 支持返回 true，否则 false
-   */
-  boolean supportSequence();
-
-  /**
-   * 表名加引号（防止关键字冲突）
-   * @param name 表名
-   * @return 加引号后的表名
-   */
-  String quoteTableName(String name);
-
-  /**
-   * 生成正则表达式匹配的 SQL 表达式。
-   * <p>
-   * 不同数据库的正则表达式语法：
-   * <ul>
-   *   <li>MySQL/MariaDB: column REGEXP ?</li>
-   *   <li>PostgreSQL: column ~ ?</li>
-   *   <li>Oracle: REGEXP_LIKE(column, ?)</li>
-   * </ul>
-   * 
-   * @param column 列名
-   * @return 正则表达式匹配的 SQL 表达式
-   */
-  default String makeRegexpExpr(String column) {
-    return column + " REGEXP ?";
+  default int maxBindParameters() {
+    return 65535;
   }
 
   /**
-   * 生成正则表达式不匹配的 SQL 表达式。
-   * <p>
-   * 不同数据库的语法：
-   * <ul>
-   *   <li>MySQL/MariaDB: column NOT REGEXP ?</li>
-   *   <li>PostgreSQL: column !~ ?</li>
-   *   <li>Oracle: NOT REGEXP_LIKE(column, ?)</li>
-   * </ul>
-   * 
-   * @param column 列名
-   * @return 正则表达式不匹配的 SQL 表达式
+   * @return 是否支持 UUID 生成函数
    */
-  default String makeNotRegexpExpr(String column) {
-    return column + " NOT REGEXP ?";
+  default boolean supportsUuid() {
+    return true;
   }
 
   /**
-   * 是否支持 GROUP BY ALL 语法。
-   * <p>
-   * GROUP BY ALL 会自动将 SELECT 列表中所有非聚合列包含到 GROUP BY 中。
-   * <ul>
-   *   <li>PostgreSQL 15+: 支持</li>
-   *   <li>MySQL: 不支持</li>
-   *   <li>Oracle: 不支持</li>
-   * </ul>
-   * 
-   * @return 支持返回 true，否则 false
+   * @return 是否支持序列
+   */
+  boolean supportsSequence();
+
+  /**
+   * @return 是否支持 {@code FULL JOIN}
+   */
+  default boolean supportsFullJoin() {
+    return true;
+  }
+
+  /**
+   * @return 是否支持 {@code GROUP BY ALL}
    */
   default boolean supportsGroupByAll() {
     return false;
   }
 
   /**
-   * 是否支持 CTE 物化提示（MATERIALIZED/NOT MATERIALIZED）。
-   * <p>
-   * CTE 物化提示用于控制公共表表达式（CTE）是否应该被物化（缓存结果）或内联到主查询中。
-   * <ul>
-   *   <li>PostgreSQL 12+: 支持</li>
-   *   <li>MySQL: 不支持</li>
-   *   <li>Oracle: 不支持</li>
-   *   <li>SQL Server: 不支持</li>
-   * </ul>
-   * <p>
-   * 示例（PostgreSQL 12+）：
-   * <pre>
-   * WITH cte_name AS MATERIALIZED (
-   *   SELECT * FROM expensive_query
-   * )
-   * SELECT * FROM cte_name;
-   * </pre>
-   * 
-   * @return 支持返回 true，否则 false
-   * @since 2024-12-31
+   * @return 是否支持 CTE 物化提示
    */
   default boolean supportsMaterializedCTE() {
     return false;
   }
 
   /**
-   * 生成二进制类型转换表达式。
-   * <p>
-   * 不同数据库的二进制类型转换：
-   * <ul>
-   *   <li><b>MySQL</b>: ? (直接使用占位符，MySQL 会自动处理 BLOB/VARBINARY)</li>
-   *   <li><b>PostgreSQL</b>: ?::bytea (需要显式类型转换)</li>
-   * </ul>
-   * 
-   * @return 二进制类型转换表达式
-   * @since 2026-01-04
+   * @return 是否支持 {@code WITH}（公共表表达式）
    */
-  default String makeBinaryTypeCast() {
-    return "?";
+  default boolean supportsCte() {
+    return true;
   }
 
-  // ==================== 字符串操作 ====================
-
   /**
-   * 生成字符串拼接表达式（在末尾追加）。
-   * <p>
-   * 不同数据库的实现：
-   * <ul>
-   *   <li><b>MySQL</b>: CONCAT(column, ?)</li>
-   *   <li><b>PostgreSQL</b>: column || ?</li>
-   * </ul>
-   * 
-   * @param column 列名
-   * @return 字符串拼接表达式
-   * @since 2026-01-04
+   * @return 是否支持 {@code ARRAY[...]} 数组值
    */
-  String makeStringConcat(String column);
-
-  /**
-   * 生成字符串前置拼接表达式（在开头添加）。
-   * <p>
-   * 不同数据库的实现：
-   * <ul>
-   *   <li><b>MySQL</b>: CONCAT(?, column)</li>
-   *   <li><b>PostgreSQL</b>: ? || column</li>
-   * </ul>
-   * 
-   * @param column 列名
-   * @return 字符串前置拼接表达式
-   * @since 2026-01-04
-   */
-  String makeStringPrepend(String column);
-
-  // ==================== JSON/JSONB 操作 ====================
-
-  /**
-   * 获取 JSON 操作方言。
-   * <p>
-   * 返回处理 JSON/JSONB 操作的方言实例，用于生成数据库特定的 JSON SQL。
-   * 
-   * @return JSON 操作方言实例
-   * @since 2026-01-04
-   */
-  JsonDialect jsonDialect();
-
-  /**
-   * 根据数据库连接自动识别并返回对应的 Dialect 实现
-   * @param conn 数据库连接
-   * @return 方言实例，无法识别时抛出异常
-   * @throws SQLException 获取元数据异常，UnsupportedOperationException 无法识别数据库类型
-   */
-  static Dialect fromConnection(Connection conn) throws SQLException {
-    DatabaseMetaData metaData = conn.getMetaData();
-    Dialect dialect = null;
-
-    String name = metaData.getDatabaseProductName().toLowerCase(Locale.ENGLISH);
-
-    if (name.contains("mysql") || name.contains("mariadb")) {
-      dialect = new MysqlDialect(metaData, new SnakeNamingConversition());
-    } else if (name.contains("postgresql")) {
-      dialect = new PostgreSQLDialect(metaData, new SnakeNamingConversition());
-    } else {
-      throw new UnsupportedOperationException("Couldn't determine DB Dialect for " + name);
-    }
-
-    return dialect;
+  default boolean supportsArray() {
+    return false;
   }
 
+  /**
+   * @return 是否支持 {@code WITH ... INSERT}（否则只支持 {@code INSERT ... WITH ... SELECT}）
+   */
+  default boolean supportsLeadingWithInInsert() {
+    return true;
+  }
+
+  /**
+   * @return 是否支持 {@code RETURNING}
+   */
+  default boolean supportsReturning() {
+    return false;
+  }
+
+  /**
+   * @return 是否支持 {@code UPDATE t JOIN ...}
+   */
+  default boolean supportsUpdateJoin() {
+    return false;
+  }
+
+  /**
+   * @return 是否支持 {@code UPDATE t SET ... FROM ...}
+   */
+  default boolean supportsUpdateFrom() {
+    return false;
+  }
+
+  /**
+   * @return 是否支持单表 {@code UPDATE/DELETE ... LIMIT}
+   */
+  default boolean supportsUpdateDeleteLimit() {
+    return false;
+  }
 }

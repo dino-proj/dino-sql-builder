@@ -3,146 +3,277 @@
 
 package cn.dinodev.sql.builder;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Objects;
+import java.util.function.Consumer;
 
+import cn.dinodev.sql.JsonType;
 import cn.dinodev.sql.SqlBuilder;
-import cn.dinodev.sql.builder.clause.FromClause;
-import cn.dinodev.sql.builder.clause.JoinClause;
-import cn.dinodev.sql.builder.clause.UpdateSetClause;
-import cn.dinodev.sql.builder.clause.WhereClause;
-import cn.dinodev.sql.builder.clause.WithClause;
-import cn.dinodev.sql.builder.clause.wheres.WhereClauseSupport;
+import cn.dinodev.sql.SqlFragment;
 import cn.dinodev.sql.dialect.Dialect;
-import cn.dinodev.sql.dialect.MysqlDialect;
-import cn.dinodev.sql.utils.SqlBuilderUtils;
 
 /**
- * SQL UPDATE语句构建器。
- * <p>
- * 用于构建 UPDATE SQL 语句的 Builder 类，支持 SET、FROM、JOIN、WHERE 等子句。
- * <p>
- * <b>支持的SQL语法：</b>
+ * UPDATE 语句构建器。
  * <ul>
- *   <li><b>基础更新：</b>UPDATE table SET col=val WHERE condition</li>
- *   <li><b>关联更新（PostgreSQL）：</b>UPDATE t1 FROM t2 WHERE t1.id=t2.id</li>
- *   <li><b>JOIN更新（MySQL）：</b>UPDATE t1 JOIN t2 ON t1.id=t2.id SET ...</li>
+ *   <li>多表更新：MySQL 使用 {@code innerJoin(...)}，PostgreSQL 使用 {@code from(...)}；</li>
+ *   <li>{@code RETURNING}（PostgreSQL）、{@code LIMIT}（MySQL）。</li>
  * </ul>
+ * <b>安全护栏</b>：没有 WHERE 条件（{@code scope} 不计入）时 {@link #build()} 抛出 {@link IllegalStateException}，
+ * 确需全表更新请调用 {@link #allowFullTable()}。
  *
  * @author Cody Lu
  * @since 2022-03-07
  */
-public final class UpdateSqlBuilder implements SqlBuilder, WhereClause<UpdateSqlBuilder>, WithClause<UpdateSqlBuilder>,
-    UpdateSetClause<UpdateSqlBuilder>, FromClause<UpdateSqlBuilder>, JoinClause<UpdateSqlBuilder> {
+public final class UpdateSqlBuilder implements SqlBuilder, WithClause<UpdateSqlBuilder>,
+    SetClause<UpdateSqlBuilder>, JoinClause<UpdateSqlBuilder>, FromClause<UpdateSqlBuilder>,
+    WhereClause<UpdateSqlBuilder> {
 
   private final Dialect dialect;
-  private final List<String> tables = new ArrayList<>();
+  private final String table;
+  private final WithState with = new WithState();
+  private final SetState sets = new SetState();
+  private final PartList joins = new PartList();
+  private final PartList from = new PartList();
+  private final ConditionList where = new ConditionList();
+  private final Returning returning = new Returning();
+  private boolean allowFullTable;
+  private int limit;
 
-  private final UpdateSetClause.InnerUpdateSetHolder setHolder = new UpdateSetClause.InnerUpdateSetHolder();
-  private final FromClause.InnerFromHolder fromHolder = new FromClause.InnerFromHolder();
-  private final JoinClause.InnerJoinHolder joinHolder = new JoinClause.InnerJoinHolder();
-  private final WhereClauseSupport.InnerWhereHolder whereHolder = new WhereClauseSupport.InnerWhereHolder();
-  private final WithClause.InnerWithHolder withHolder = new WithClause.InnerWithHolder();
-
-  /**
-   * 私有构造函数，防止直接实例化
-   * @param dialect 数据库方言实例
-   */
-  private UpdateSqlBuilder(final Dialect dialect) {
-    this.dialect = dialect;
+  private UpdateSqlBuilder(final Dialect dialect, final String table) {
+    this.dialect = Objects.requireNonNull(dialect, "dialect");
+    this.table = table;
   }
 
   /**
-   * 根据表名创建UPDATE语句构建器
-   * <p>支持的格式：
-   * <p>- <code>"table1"</code>
-   * <p>- <code>"table1 as t1"</code>
+   * {@code UPDATE table}
    *
-   * @param dialect 数据库方言实例
+   * @param dialect 方言
    * @param table 表名
-   * @return 配置好的UpdateSqlBuilder实例
+   * @return 构建器
    */
   public static UpdateSqlBuilder create(final Dialect dialect, final String table) {
-    UpdateSqlBuilder builder = new UpdateSqlBuilder(dialect);
-    builder.tables.add(table);
-    return builder;
+    return new UpdateSqlBuilder(dialect, Conditions.table(dialect, table, null));
   }
 
   /**
-   * 根据表名和别名创建UPDATE语句构建器
-   * <p>生成的sql片段为：table AS alias
+   * {@code UPDATE table AS alias}
    *
-   * @param dialect 数据库方言实例
+   * @param dialect 方言
    * @param table 表名
-   * @param alias 表别名
-   * @return 配置好的UpdateSqlBuilder实例
+   * @param alias 别名
+   * @return 构建器
    */
   public static UpdateSqlBuilder create(final Dialect dialect, final String table, final String alias) {
-    UpdateSqlBuilder builder = new UpdateSqlBuilder(dialect);
-    builder.tables.add(table + " AS " + alias);
-    return builder;
+    return new UpdateSqlBuilder(dialect, Conditions.table(dialect, table, alias));
+  }
+
+  // ==================== UPDATE 专用赋值 ====================
+
+  /**
+   * {@code column = column + 1}
+   *
+   * @param column 列名
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder increment(final String column) {
+    return increment(column, 1);
   }
 
   /**
-   * 创建多表UPDATE语句构建器（MySQL风格）。
-   * <p>
-   * 示例：
-   * <pre>
-   * UpdateSqlBuilder.createMultiTable(dialect, "orders o", "order_items oi")
-   *     .set("o.status", "completed")
-   *     .set("oi.shipped", true)
-   *     .where("o.id = oi.order_id");
-   * // 生成：UPDATE orders o, order_items oi SET o.status = ?, oi.shipped = ? WHERE o.id = oi.order_id
-   * </pre>
-   * <p>
-   * <b>注意：</b>多表UPDATE主要用于MySQL，PostgreSQL应使用FROM子句。
+   * {@code column = column + ?}
    *
-   * @param dialect 数据库方言实例
-   * @param tables 表名数组（可包含别名）
-   * @return 配置好的UpdateSqlBuilder实例
+   * @param column 列名
+   * @param delta 增量
+   * @return 构建器本身
    */
-  public static UpdateSqlBuilder createMultiTable(final Dialect dialect, final String... tables) {
-    UpdateSqlBuilder builder = new UpdateSqlBuilder(dialect);
-    if (tables != null && tables.length > 0) {
-      for (String table : tables) {
-        builder.tables.add(table);
-      }
+  public UpdateSqlBuilder increment(final String column, final Number delta) {
+    return arithmetic(column, "+", delta);
+  }
+
+  /**
+   * {@code column = column - 1}
+   *
+   * @param column 列名
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder decrement(final String column) {
+    return decrement(column, 1);
+  }
+
+  /**
+   * {@code column = column - ?}
+   *
+   * @param column 列名
+   * @param delta 减量
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder decrement(final String column, final Number delta) {
+    return arithmetic(column, "-", delta);
+  }
+
+  /**
+   * {@code column = column * ?}
+   *
+   * @param column 列名
+   * @param factor 乘数
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder multiply(final String column, final Number factor) {
+    return arithmetic(column, "*", factor);
+  }
+
+  /**
+   * {@code column = column / ?}
+   *
+   * @param column 列名
+   * @param divisor 除数
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder divide(final String column, final Number divisor) {
+    return arithmetic(column, "/", divisor);
+  }
+
+  private UpdateSqlBuilder arithmetic(final String column, final String op, final Number value) {
+    Objects.requireNonNull(value, "value");
+    final String col = Conditions.column(dialect, column);
+    return setRaw(col, col + " " + op + " ?", value);
+  }
+
+  /**
+   * 在文本列末尾追加（MySQL {@code CONCAT(col, ?)}，PostgreSQL {@code col || ?}）。
+   *
+   * @param column 列名
+   * @param value 追加的文本
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder appendText(final String column, final CharSequence value) {
+    return setRaw(column, dialect.makeStringConcat(Conditions.column(dialect, column)), value);
+  }
+
+  /**
+   * 在文本列开头插入。
+   *
+   * @param column 列名
+   * @param value 插入的文本
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder prependText(final String column, final CharSequence value) {
+    return setRaw(column, dialect.makeStringPrepend(Conditions.column(dialect, column)), value);
+  }
+
+  /**
+   * 对 JSON 列执行链式操作。
+   *
+   * @param column 列名
+   * @param operations 操作
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder json(final String column, final Consumer<JsonOperations> operations) {
+    return applyJson(column, JsonType.JSON, operations);
+  }
+
+  /**
+   * 对 JSONB 列执行链式操作。
+   *
+   * @param column 列名
+   * @param operations 操作
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder jsonb(final String column, final Consumer<JsonOperations> operations) {
+    return applyJson(column, JsonType.JSONB, operations);
+  }
+
+  private UpdateSqlBuilder applyJson(final String column, final JsonType type,
+      final Consumer<JsonOperations> operations) {
+    final String col = Conditions.column(dialect, column);
+    final JsonOperations ops = new JsonOperations(dialect.jsonDialect(), type, col);
+    operations.accept(ops);
+    final SqlPart part = ops.apply();
+    if (part != null) {
+      sets.add(col, part);
     }
-    return builder;
+    return this;
   }
 
+  // ==================== 其他 ====================
+
   /**
-   * 添加额外的表到UPDATE子句（用于多表UPDATE）。
-   * <p>
-   * 示例：
-   * <pre>
-   * UpdateSqlBuilder.create(dialect, "orders", "o")
-   *     .addTable("order_items", "oi")
-   *     .set("o.status", "completed")
-   *     .where("o.id = oi.order_id");
-   * </pre>
+   * 显式允许没有 WHERE 条件的全表更新。
    *
-   * @param table 表名
    * @return 构建器本身
    */
-  public UpdateSqlBuilder addTable(final String table) {
-    this.tables.add(table);
+  public UpdateSqlBuilder allowFullTable() {
+    this.allowFullTable = true;
     return this;
   }
 
   /**
-   * 添加带别名的表到UPDATE子句（用于多表UPDATE）。
+   * 限制更新行数（MySQL）。
    *
-   * @param table 表名
-   * @param alias 表别名
+   * @param limit 行数，必须大于 0
    * @return 构建器本身
+   * @throws UnsupportedOperationException 方言不支持时抛出
    */
-  public UpdateSqlBuilder addTable(final String table, final String alias) {
-    this.tables.add(table + " AS " + alias);
+  public UpdateSqlBuilder limit(final int limit) {
+    if (!dialect.supportsUpdateDeleteLimit()) {
+      throw new UnsupportedOperationException(dialect.getDialectName() + " does not support UPDATE ... LIMIT");
+    }
+    this.limit = Builders.requireLimit(limit);
     return this;
   }
 
-  // ==================== ClauseSupport 实现 ====================
+  /**
+   * {@code RETURNING columns}（PostgreSQL）。
+   *
+   * @param columns 返回列
+   * @return 构建器本身
+   */
+  public UpdateSqlBuilder returning(final String... columns) {
+    returning.add(dialect, columns);
+    return this;
+  }
+
+  /**
+   * 生成 UPDATE SQL。
+   *
+   * @return SQL 与参数
+   * @throws IllegalStateException 没有 SET，或没有 WHERE 且未调用 {@link #allowFullTable()}
+   * @throws UnsupportedOperationException 使用了方言不支持的 JOIN / FROM
+   */
+  @Override
+  public SqlFragment build() {
+    if (sets.isEmpty()) {
+      throw new IllegalStateException("UPDATE requires at least one SET expression");
+    }
+    if (!where.hasConditions() && !allowFullTable) {
+      throw new IllegalStateException(
+          "UPDATE without WHERE is not allowed; call allowFullTable() to update all rows explicitly");
+    }
+    if (!joins.isEmpty() && !dialect.supportsUpdateJoin()) {
+      throw new UnsupportedOperationException(
+          dialect.getDialectName() + " does not support JOIN in UPDATE, use from(...) instead");
+    }
+    if (!from.isEmpty() && !dialect.supportsUpdateFrom()) {
+      throw new UnsupportedOperationException(
+          dialect.getDialectName() + " does not support UPDATE ... FROM, use innerJoin(...) instead");
+    }
+    final SqlBuffer out = new SqlBuffer();
+    with.render(out);
+    out.append("UPDATE ").append(table);
+    joins.render(out, "", "");
+    sets.renderUpdate(out);
+    from.render(out, " FROM ", ", ");
+    where.render(out, " WHERE ");
+    if (limit > 0) {
+      out.append(" LIMIT ").append(String.valueOf(limit));
+    }
+    returning.render(out);
+    return out.toFragment(dialect);
+  }
+
+  @Override
+  public String toString() {
+    return Builders.describe(this);
+  }
 
   @Override
   public UpdateSqlBuilder self() {
@@ -154,132 +285,28 @@ public final class UpdateSqlBuilder implements SqlBuilder, WhereClause<UpdateSql
     return dialect;
   }
 
-  // ==================== UpdateSetClause 实现 ====================
-
   @Override
-  public UpdateSetClause.InnerUpdateSetHolder innerUpdateSetHolder() {
-    return setHolder;
-  }
-
-  // ==================== FromClause 实现 ====================
-
-  @Override
-  public FromClause.InnerFromHolder innerFromHolder() {
-    return fromHolder;
-  }
-
-  // ==================== JoinClause 实现 ====================
-
-  @Override
-  public JoinClause.InnerJoinHolder innerJoinHolder() {
-    return joinHolder;
-  }
-
-  // ==================== WhereClauseSupport 实现 ====================
-
-  @Override
-  public WhereClauseSupport.InnerWhereHolder innerWhereHolder() {
-    return whereHolder;
-  }
-
-  // ==================== WithClause 实现 ====================
-
-  @Override
-  public InnerWithHolder innerWithHolder() {
-    return withHolder;
-  }
-
-  // ==================== SqlBuilder 实现 ====================
-
-  @Override
-  public String getSql() {
-    final StringBuilder sql = new StringBuilder(64);
-
-    // WITH 子句
-    withHolder.appendSql(sql);
-
-    // UPDATE 子句
-    sql.append("UPDATE ");
-    SqlBuilderUtils.appendList(sql, tables, "", ", ");
-
-    // JOIN 子句（MySQL风格：UPDATE table JOIN ...）
-    // MySQL支持在UPDATE和SET之间使用JOIN
-    if (!joinHolder.isEmpty() && dialect instanceof MysqlDialect) {
-      joinHolder.appendSql(sql);
-    }
-
-    // SET 子句
-    setHolder.appendSql(sql);
-
-    // FROM 子句（PostgreSQL风格：UPDATE table SET ... FROM ...）
-    // PostgreSQL支持在SET之后使用FROM
-    if (!fromHolder.isEmpty() && !(dialect instanceof MysqlDialect)) {
-      fromHolder.appendSql(sql);
-    }
-
-    // 如果是PostgreSQL且有JOIN，需要将JOIN转换为FROM或报错
-    if (!joinHolder.isEmpty() && !(dialect instanceof MysqlDialect)) {
-      throw new UnsupportedOperationException(
-          "PostgreSQL does not support JOIN in UPDATE statements. Use FROM clause instead.");
-    }
-
-    // WHERE 子句
-    whereHolder.appendSql(sql);
-
-    return sql.toString();
+  public WithState withState() {
+    return with;
   }
 
   @Override
-  public Object[] getParams() {
-    final List<Object> allParams = new ArrayList<>();
-
-    // WITH 参数
-    withHolder.appendParams(allParams);
-
-    // JOIN 参数（MySQL风格，在SET之前）
-    if (dialect instanceof MysqlDialect) {
-      joinHolder.appendParams(allParams);
-    }
-
-    // SET 参数
-    setHolder.appendParams(allParams);
-
-    // FROM 参数（PostgreSQL风格，在SET之后）
-    if (!(dialect instanceof MysqlDialect)) {
-      fromHolder.appendParams(allParams);
-    }
-
-    // WHERE 参数
-    whereHolder.appendParams(allParams);
-
-    return allParams.toArray();
+  public SetState setState() {
+    return sets;
   }
 
   @Override
-  public String toString() {
-    return this.getSql();
+  public PartList joinState() {
+    return joins;
   }
 
   @Override
-  public int getParamCount() {
-    int count = 0;
-
-    // WITH 参数
-    count += withHolder.getParamsCount();
-
-    // FROM 参数
-    count += fromHolder.getParamsCount();
-
-    // JOIN 参数
-    count += joinHolder.getParamsCount();
-
-    // SET 参数
-    count += setHolder.getParamsCount();
-
-    // WHERE 参数
-    count += whereHolder.getParamsCount();
-
-    return count;
+  public PartList fromState() {
+    return from;
   }
 
+  @Override
+  public ConditionList whereState() {
+    return where;
+  }
 }

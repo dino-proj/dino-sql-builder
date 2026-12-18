@@ -1,5 +1,5 @@
 <div align="center">
-  <div><img src="./.assert/intro.svg" style="max-height:300px"  /></div>
+  <div><img src="./.assets/intro.svg" style="max-height:300px"  /></div>
 </div>
 
 ## 🦖 Dino Sql Builder
@@ -13,13 +13,11 @@ Dino Sql Builder 是一个轻量级、类型安全的 Java SQL 构建工具，�
 
 ## ✨ 核心特性
 
-- **🔒 类型安全** - 强类型 API 设计，编译期发现错误，避免 SQL 注入
-- **⛓️ 链式调用** - 流畅的 Fluent API，代码可读性强，易于维护
-- **🎯 功能完整** - 支持 SELECT、INSERT、UPDATE、DELETE 以及复杂子查询
-- **🌐 多数据库** - 内置 MySQL、PostgreSQL 方言，轻松扩展其他数据库
-- **📐 命名转换** - 自动处理驼峰/下划线命名转换，无需手动适配
-- **🪶 零依赖** - 纯 Java 实现，无第三方依赖，轻量集成
-- **🧪 高测试覆盖** - 完善的单元测试，代码质量有保障
+- **⛓️ 链式调用** - Fluent API，`build()` 一次生成不可变的 SQL 与参数
+- **🔒 安全默认值** - 值一律参数绑定；`?` 与参数数量不一致立即报错；空 `IN` 不会变成全表；无 WHERE 的 UPDATE/DELETE 默认拒绝；LIKE 自动转义；排序字段校验；JSON 路径参数化
+- **🎯 功能完整** - SELECT / INSERT / UPDATE / DELETE、子查询、CTE、UNION、窗口函数、CASE WHEN、行锁、Upsert、RETURNING
+- **🌐 多数据库** - 内置 MySQL、MariaDB、PostgreSQL 方言，按数据库版本适配语法
+- **🪶 零依赖** - 纯 Java 17，无第三方运行时依赖
 
 ---
 
@@ -27,664 +25,385 @@ Dino Sql Builder 是一个轻量级、类型安全的 Java SQL 构建工具，�
 
 ### Maven
 
-在你的 `pom.xml` 中添加依赖：
-
 ```xml
 <dependency>
   <groupId>cn.dinodev</groupId>
   <artifactId>dino-sql-builder</artifactId>
-  <version>3.1</version>
+  <version>4.0</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```gradle
-implementation 'cn.dinodev:dino-sql-builder:3.1'
+implementation 'cn.dinodev:dino-sql-builder:4.0'
 ```
+
+从 3.x 升级请阅读 [MIGRATION.md](./MIGRATION.md)。
 
 ---
 
 ## 🚀 快速开始
 
-### 1. 初始化方言
-
-方言（Dialect）是数据库适配层，负责处理不同数据库的语法差异和命名转换。
-
 ```java
-import cn.dinodev.sql.dialect.MysqlDialect;
-import cn.dinodev.sql.naming.CamelNamingConversition;
+// 方言：从连接自动识别（MySQL、MariaDB、PostgreSQL），或以版本号直接创建
+Dialect dialect = Dialect.fromConnection(connection);
+Dialect mysql = new MysqlDialect(8, NamingConversion.ofSnake());
+Dialect pg = new PostgreSQLDialect(16, NamingConversion.ofSnake());
+Dialect maria = new MariaDBDialect(10, 6, NamingConversion.ofSnake());
 
-// MySQL 方言，使用驼峰命名
-Dialect dialect = new MysqlDialect(null, new CamelNamingConversition());
-
-// PostgreSQL 方言，使用下划线命名
-Dialect pgDialect = new PostgreSQLDialect(metaData, new SnakeNamingConversition());
-```
-
-### 2. 构建简单查询
-
-```java
-import cn.dinodev.sql.builder.SelectSqlBuilder;
-
-// 基本 SELECT
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "users")
-    .column("id", "name", "email")
+SqlFragment query = SelectSqlBuilder.create(dialect, "users")
+    .columns("id", "name", "email")
     .eq("status", 1)
     .gt("age", 18)
     .orderByDesc("created_at")
-    .limit(10);
+    .limit(10)
+    .build();
 
-String sql = builder.getSql();
-// SELECT id, name, email FROM users WHERE status = ? AND (age > ?) ORDER BY created_at DESC LIMIT 10
+query.sql();     // SELECT id, name, email FROM users WHERE status = ? AND age > ? ORDER BY created_at DESC LIMIT 10
+query.params();  // [1, 18]
 
-Object[] params = builder.getParams();
-// [1, 18]
+jdbcTemplate.query(query.sql(), rowMapper, query.params().toArray());
 ```
+
+`build()` 返回不可变的 `SqlFragment`，可缓存、可跨线程传递；构建器本身可变且非线程安全。
+`getSql()` / `getParams()` 是 `build()` 的便捷方法，每次调用都会重新生成。
 
 ---
 
 ## 📖 使用示例
 
-### SELECT 查询
+### SELECT
 
-#### 基本查询
-
-```java
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "users")
-    .column("id", "name", "email")
-    .eq("status", 1)
-    .like("name", "张")
-    .orderByAsc("name")
-    .limit(20);
-```
-
-#### JOIN 查询
+#### JOIN、分组与聚合
 
 ```java
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "users", "u")
-    .column("u.id", "u.name", "o.order_no", "o.amount")
-    .leftJoin("orders", "o", "u.id = o.user_id")
-    .eq("u.status", 1)
-    .gt("o.amount", 100)
-    .orderByDesc("o.created_at");
-```
-
-#### GROUP BY 和聚合
-
-```java
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "orders")
-    .column("user_id", "COUNT(*) AS order_count", "SUM(amount) AS total")
-    .eq("status", "completed")
-    .groupBy("user_id")
-    .havingCountGt(5)  // HAVING COUNT(*) > 5
+SelectSqlBuilder.create(dialect, "orders", "o")
+    .column("o.user_id")
+    .columnRawAs("COUNT(*)", "order_count")                          // 表达式列只能用 xxxRaw
+    .columnRawAs("SUM(o.amount)", "total")
+    .leftJoin("users", "u", "u.id", "o.user_id")                     // ON u.id = o.user_id（列名校验）
+    .leftJoinRaw("levels", "l", "l.id = u.level_id AND l.status = ?", 1)  // 复杂 ON：原样拼接，值用 ? 绑定
+    .eq("o.status", "completed")
+    .groupBy("o.user_id")
+    .havingCount(Oper.GT, 5)              // HAVING COUNT(*) > ?
+    .havingSum("o.amount", Oper.GTE, 1000)
     .orderByDesc("total")
-    .limit(10);
+    .page(2, 20);                         // LIMIT 20 OFFSET 20
 ```
 
-#### 子查询
+#### 子查询（生成时才求值）
 
 ```java
-// 创建子查询
-SelectSqlBuilder subQuery = SelectSqlBuilder.create(dialect, "orders")
-    .column("user_id")
-    .eq("status", "completed")
-    .groupBy("user_id")
-    .havingCountGt(10);
+SelectSqlBuilder paid = SelectSqlBuilder.create(dialect, "orders").column("user_id").eq("status", "paid");
 
-// 在主查询中使用
-SelectSqlBuilder mainQuery = SelectSqlBuilder.create(dialect, "users")
-    .column("id", "name")
-    .in("id", subQuery);  // WHERE id IN (子查询)
+SelectSqlBuilder.create(dialect, "users")
+    .in("id", paid)                       // id IN (SELECT user_id FROM orders WHERE status = ?)
+    .exists(SelectSqlBuilder.create(dialect, "logins").columnRaw("1").whereRaw("logins.uid = users.id"));
+
+SelectSqlBuilder.create(paid, "p").eq("p.user_id", 1);            // FROM 子查询
+SelectSqlBuilder.create(dialect, "users", "u")
+    .leftJoin(paid, "p", "p.user_id", "u.id");                    // JOIN 子查询
 ```
 
-#### UNION 查询
+所有子查询（`in/exists/from/join/with/union/column/setQuery/select`）都在外层 `build()` 时才生成，
+因此之后对子查询的修改会生效；集合参数则在调用时复制。
+
+#### UNION 与 CTE
 
 ```java
-SelectSqlBuilder query1 = SelectSqlBuilder.create(dialect, "users")
-    .column("name", "email")
-    .eq("type", "admin");
+SelectSqlBuilder admins = SelectSqlBuilder.create(dialect, "users").columns("name").eq("type", "admin");
+SelectSqlBuilder top = SelectSqlBuilder.create(dialect, "customers").columns("name").orderByDesc("score").limit(10);
+admins.unionAll(top);
+// SELECT name FROM users WHERE type = ? UNION ALL (SELECT name FROM customers ORDER BY score DESC LIMIT 10)
 
-SelectSqlBuilder query2 = SelectSqlBuilder.create(dialect, "customers")
-    .column("name", "email")
-    .eq("vip", 1);
-
-// UNION（去重）
-SelectSqlBuilder unionQuery = query1.union(query2);
-
-// UNION ALL（保留重复）
-SelectSqlBuilder unionAllQuery = query1.unionAll(query2);
+SelectSqlBuilder.create(dialect, "user_orders")
+    .with("user_orders", SelectSqlBuilder.create(dialect, "orders")
+        .column("user_id").columnRawAs("COUNT(*)", "cnt").groupBy("user_id"))
+    .gt("cnt", 10);
 ```
 
-#### 复杂综合查询
+#### CASE WHEN 与窗口函数
 
 ```java
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "products", "p")
-    .distinct()
-    .column("p.id", "p.name", "p.price", "c.name AS category_name")
-    .leftJoin("categories", "c", "p.category_id = c.id")
-    .eqIfNotNull("p.status", 1)          // 条件为真才添加
-    .gtIfNotNull("p.price", 100)
-    .in("p.category_id", Arrays.asList(1, 2, 3))
-    .likeIfNotBlank("p.name", "手机")    // 参数非空才添加
-    .isNotNull("p.inventory")
-    .groupBy("p.id", "c.name")
-    .havingCountGt(0)
-    .orderByDesc("p.price")
-    .orderByAsc("p.name")
-    .limitPage(2, 20);  // 第2页，每页20条
-
-String sql = builder.getSql();
-Object[] params = builder.getParams();
+SelectSqlBuilder.create(dialect, "employees")
+    .columns("id", "name")
+    .column(CaseWhen.create()
+        .when("salary", Oper.GTE, 50000).then("high")
+        .when("salary", Oper.GTE, 20000).then("mid")
+        .orElse("low"), "level")
+    .columnOverRaw("ROW_NUMBER()", WindowSpec.over().partitionBy("dept_id").orderByDesc("salary"), "rn");
+// SELECT id, name, (CASE WHEN salary >= ? THEN ? WHEN salary >= ? THEN ? ELSE ? END) AS level,
+//        ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rn FROM employees
 ```
 
-### INSERT 语句
-
-#### 基本插入
+#### 排序
 
 ```java
-InsertSqlBuilder builder = InsertSqlBuilder.create(dialect, "users")
+builder.orderBy(sortField, ascending)            // 列名必须是简单标识符（如 t.create_at，或方言引号段 `order` / "order"），可直接使用前端传入的字段
+    .orderByDesc("created_at", "id")
+    .orderBy("score", false, NullsOrder.NULLS_LAST)  // MySQL 自动以 score IS NULL 排序模拟
+    .orderByRaw("FIELD(status, 'A', 'B')");       // 原始表达式，原样拼接，只能传入可信字符串
+```
+
+#### 行锁
+
+```java
+SelectSqlBuilder.create(dialect, "jobs").eq("status", "pending").limit(10).forUpdateSkipLocked();
+// ... LIMIT 10 FOR UPDATE SKIP LOCKED
+// 另有 forUpdate()、forUpdateNoWait()、forShare()；MySQL 5.x 共享锁为 LOCK IN SHARE MODE
+```
+
+#### 分页计数
+
+```java
+SelectSqlBuilder query = SelectSqlBuilder.create(dialect, "users").columns("id", "name").eq("status", 1)
+    .orderByDesc("id").limit(20, 40);
+
+SqlFragment count = query.buildCount();   // SELECT count(1) AS cnt FROM users WHERE status = ?   [1]
+```
+
+计数 SQL 去掉 ORDER BY、LIMIT 与行锁；含 `DISTINCT`、`GROUP BY`、`UNION` 或表达式列时自动包装为子查询。
+
+### WHERE 条件
+
+```java
+builder
+    .eq("status", 1)                          // status = ?
+    .eq("deleted_at", null)                   // deleted_at IS NULL
+    .ne("type", 0)                            // type <> ?
+    .gte("score", 60).lt("price", 100)
+    .in("category_id", List.of(1, 2, 3))      // category_id IN (?, ?, ?)
+    .notIn("status", List.of(0, -1))
+    .between("age", 18, 65)                   // age BETWEEN ? AND ?（任一端为 null 时退化为 >= / <=）
+    .notBetween("price", 0, 10)
+    .like("name", "张")                        // name LIKE ?            参数 %张%
+    .startsWith("code", "A_")                 // code LIKE ? ESCAPE '!' 参数 A!_%
+    .isNotNull("email")
+    .whereRaw("DATE(created_at) = ?", "2024-01-01");   // 任意表达式只能用 xxxRaw
+```
+
+#### 空值、空集合与可选条件
+
+| 调用 | 结果 |
+|---|---|
+| `eq(col, null)` / `ne(col, null)` | `col IS NULL` / `col IS NOT NULL` |
+| `gt/gte/lt/lte(col, null)` | 抛出 `IllegalArgumentException`，可选条件用 `gtIfNotNull` 等 |
+| `in(col, 空集合或 null)` | `1 = 0`（恒假，不会查询/删除全表） |
+| `inIfNotEmpty(col, 空集合)` | 忽略 |
+| `notIn(col, 空集合)` | 忽略 |
+| `like/startsWith/endsWith/regexp(col, null 或空白)` | 忽略 |
+| 原始表达式 `?` 数量与参数不一致 | 立即抛出 `IllegalArgumentException` |
+
+```java
+builder
+    .eqIfNotNull("name", name)                 // name 为 null 时不添加
+    .eqIfNotBlank("code", code)
+    .like("email", keyword)                    // keyword 为空白时不添加
+    .when(onlyVip, b -> b.eq("level", "VIP").orderByDesc("score"));   // 任意条件块
+```
+
+#### AND / OR：anyOf / allOf 分组
+
+链式条件一律以 AND 连接；OR 只能写在分组里，连接符属于分组而不是单个条件，因此不存在 AND / OR 混排的优先级问题：
+
+```java
+builder.eq("status", 1)
+    .anyOf(g -> g.eq("type", "A")
+                 .allOf(h -> h.eq("vip", true).gt("score", 90)));
+// WHERE status = ? AND (type = ? OR (vip = ? AND score > ?))
+
+builder.anyOf(g -> g.like("name", kw).like("code", kw));   // kw 为空白时整个分组被忽略
+// WHERE (name LIKE ? OR code LIKE ?)
+
+builder.scopeEq("tenant_id", tenantId).scope("status", Oper.NE, "deleted").anyOf(g -> g.eq("a", 1).eq("b", 2));
+// WHERE tenant_id = ? AND status <> ? AND (a = ? OR b = ?)
+```
+
+- `anyOf` 生成 `(c1 OR c2 ...)`，`allOf` 生成 `(c1 AND c2 ...)`，可任意嵌套；组内可用所有条件方法（含 `like`、`xxxIfNotNull`、`when`、`whereRaw`）。
+- 被跳过的条件不参与分组；分组为空时忽略，只有一个条件时不加括号。
+- 多个条件中，原始表达式（`whereRaw`）自动加括号，避免优先级错误。
+- `scope` / `scopeEq` / `scopeRaw` 始终 AND 在最前，分组内的 OR 无法绕过，适用于租户隔离、逻辑删除；分组内不允许使用 scope。
+- HAVING 同理：`havingCount/havingSum/...` 以 AND 连接，OR 写在 `havingAnyOf(h -> h.sum("amount", Oper.GTE, 1000).count(Oper.GT, 20))` 里。
+
+### INSERT
+
+```java
+InsertSqlBuilder.create(dialect, "users")
     .set("name", "张三")
-    .set("age", 25)
-    .set("email", "zhangsan@example.com")
-    .setExpression("created_at", "NOW()");  // 数据库函数
+    .setRaw("status", "UPPER(?)", "active")    // 列名校验，表达式原样拼接
+    .setNow("created_at")                      // CURRENT_TIMESTAMP
+    .setIfNotNull("nickname", nickname)
+    .setIfNotBlank("email", email);
 
-String sql = builder.getSql();
-// INSERT INTO users (name, age, email, created_at) VALUES (?, ?, ?, NOW())
+InsertSqlBuilder.create(dialect, "users")      // 批量
+    .columns("name", "age")
+    .values("张三", 25)
+    .values("李四", 30);
+// INSERT INTO users (name, age) VALUES (?, ?), (?, ?)
 
-Object[] params = builder.getParams();
-// ["张三", 25, "zhangsan@example.com"]
+InsertSqlBuilder.create(dialect, "archive")    // INSERT ... SELECT
+    .columns("id", "name")
+    .select(SelectSqlBuilder.create(dialect, "users").columns("id", "name").lt("last_login", cutoff));
+
+InsertSqlBuilder.create(pg, "users")           // Upsert + RETURNING
+    .set("id", 1).set("name", "张三")
+    .onConflictDoUpdate(List.of("id"))         // 默认更新除冲突列外的所有列
+    .returning("id");
+// PostgreSQL: ... ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING id
+// MySQL:      ... ON DUPLICATE KEY UPDATE name = VALUES(name)（MySQL 不支持 RETURNING）
 ```
 
-#### 批量插入
+### UPDATE
 
 ```java
-InsertSqlBuilder builder = InsertSqlBuilder.create(dialect, "users")
-    .columns("name", "age", "email")
-    .values("张三", 25, "zhangsan@example.com")
-    .values("李四", 30, "lisi@example.com")
-    .values("王五", 28, "wangwu@example.com");
-
-String sql = builder.getSql();
-// INSERT INTO users (name, age, email) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)
-```
-
-#### 使用表达式
-
-```java
-InsertSqlBuilder builder = InsertSqlBuilder.create(dialect, "users")
-    .set("name", "张三")
-    .set("status", "UPPER(?)", "active")  // 自定义表达式
-    .setExpression("id", "UUID()")
-    .setExpression("created_at", "CURRENT_TIMESTAMP");
-```
-
-#### 条件插入
-
-```java
-String nickname = null;
-InsertSqlBuilder builder = InsertSqlBuilder.create(dialect, "users")
-    .set("name", "张三")
-    .setIfNotNull("nickname", nickname)  // nickname 为 null，不会插入
-    .setIfNotBlank("email", "");         // email 为空字符串，不会插入
-```
-
-### UPDATE 语句
-
-#### 基本更新
-
-```java
-UpdateSqlBuilder builder = UpdateSqlBuilder.create(dialect, "users")
-    .set("name", "张三")
-    .set("age", 26)
-    .setExpression("updated_at", "NOW()")
-    .eq("id", 1);
-
-String sql = builder.getSql();
-// UPDATE users SET name = ?, age = ?, updated_at = NOW() WHERE id = ?
-```
-
-#### 表达式更新
-
-```java
-UpdateSqlBuilder builder = UpdateSqlBuilder.create(dialect, "products")
-    .increment("view_count")        // view_count = view_count + 1
-    .decrement("stock", 5)          // stock = stock - 5
+UpdateSqlBuilder.create(dialect, "products")
+    .set("name", "新名称")                     // name = ?
+    .setIfNotNull("price", price)
+    .increment("view_count")                   // view_count = view_count + ?
+    .multiply("score", new BigDecimal("0.9"))  // 数值一律参数绑定；同一列只能赋值一次
+    .increment("version")                      // version = version + ?
     .eq("id", 100);
-```
 
-#### 关联更新（MySQL）
+UpdateSqlBuilder.create(mysql, "orders", "o")  // MySQL：JOIN 更新
+    .innerJoin("users", "u", "o.user_id", "u.id")
+    .set("o.status", "vip")
+    .eq("u.level", "VIP");
 
-```java
-UpdateSqlBuilder builder = UpdateSqlBuilder.create(dialect, "orders", "o")
-    .innerJoin("users", "u", "o.user_id = u.id")
-    .set("o.status", "vip_processed")
-    .eq("u.level", "VIP")
-    .eq("o.status", "pending");
-```
-
-#### 关联更新（PostgreSQL）
-
-```java
-UpdateSqlBuilder builder = UpdateSqlBuilder.create(pgDialect, "orders", "o")
+UpdateSqlBuilder.create(pg, "orders", "o")     // PostgreSQL：FROM 更新 + RETURNING
+    .set("status", "vip")
     .from("users", "u")
-    .set("o.status", "vip_processed")
-    .where("o.user_id = u.id")
+    .whereRaw("o.user_id = u.id")
     .eq("u.level", "VIP")
-    .eq("o.status", "pending");
-```
+    .returning("o.id");
 
-#### 条件更新
-
-```java
-Integer newAge = null;
-String newEmail = "newemail@example.com";
-
-UpdateSqlBuilder builder = UpdateSqlBuilder.create(dialect, "users")
-    .setIfNotNull("age", newAge)        // newAge 为 null，不会更新
-    .setIfNotBlank("email", newEmail)   // newEmail 不为空，会更新
+UpdateSqlBuilder.create(pg, "users")           // JSON：路径与键一律参数绑定
+    .jsonb("profile", ops -> ops
+        .merge("{\"vip\": true}")
+        .setPath(JsonPath.of("address", "city"), "\"上海\"")
+        .removeKey("temp"))
     .eq("id", 1);
 ```
 
-### DELETE 语句
-
-#### 基本删除
+### DELETE
 
 ```java
-DeleteSqlBuilder builder = DeleteSqlBuilder.create(dialect, "users")
-    .eq("id", 1);
-
-String sql = builder.getSql();
-// DELETE FROM users WHERE id = ?
+DeleteSqlBuilder.create(dialect, "logs").lt("created_at", cutoff).limit(1000);   // LIMIT 仅 MySQL
+DeleteSqlBuilder.create(pg, "sessions").eq("user_id", 1).returning("id");
 ```
 
-#### 条件删除
+### 安全护栏：禁止误更新/误删全表
+
+没有 WHERE 条件时（`scope` 不计入），`UpdateSqlBuilder` 与 `DeleteSqlBuilder` 的 `build()` 抛出
+`IllegalStateException`。确需操作全表时显式调用 `allowFullTable()`：
 
 ```java
-DeleteSqlBuilder builder = DeleteSqlBuilder.create(dialect, "users")
-    .eq("status", 0)
-    .lt("last_login", "2023-01-01")
-    .isNull("email");
-
-String sql = builder.getSql();
-// DELETE FROM users WHERE status = ? AND (last_login < ?) AND (email IS NULL)
+DeleteSqlBuilder.create(dialect, "tmp_import").allowFullTable();
 ```
 
-#### 批量删除
+### 标识符校验与 xxxRaw
 
-```java
-DeleteSqlBuilder builder = DeleteSqlBuilder.create(dialect, "logs")
-    .in("id", Arrays.asList(1, 2, 3, 4, 5));
-```
+所有接收表名、别名、列名的方法（`from`、`xxxJoin`、`column/columns`、`eq/in/like/...`、`scope`、`groupBy`、`orderBy`、
+`set`、`returning`、`onConflictDoUpdate`、`WindowSpec.partitionBy` 等）都按标识符校验：只接受 `name`、`t.name`、
+方言引号段（MySQL `` `order` ``、PostgreSQL `"order"`），SELECT/RETURNING 另允许 `*` 与 `t.*`；不合法时抛出
+`IllegalArgumentException`。因此这些参数即使来自外部输入也不会造成注入。
 
-### WHERE 条件构建
+需要函数、运算、复杂 ON 条件等任意 SQL 时，只能使用名称以 `Raw` 结尾的方法，它们原样拼接，**只能传入可信字符串**：
 
-Dino Sql Builder 提供了丰富的条件构建方法，支持各种比较操作符和逻辑组合。
+| 用途 | Raw 方法 |
+|---|---|
+| WHERE / 作用域 | `whereRaw`、`existsRaw`、`notExistsRaw`、`scopeRaw` |
+| SELECT 列 | `columnRaw`、`columnRawAs`、`columnOverRaw` |
+| JOIN ON | `innerJoinRaw`、`leftJoinRaw`、`rightJoinRaw`、`fullJoinRaw` |
+| GROUP BY / HAVING / ORDER BY | `groupByRaw`、`havingRaw`、`HavingGroup.raw`、`orderByRaw` |
+| 赋值 | `setRaw(column, expr, params...)`（列名仍校验） |
+| CASE / 窗口 | `CaseWhen.whenRaw/thenRaw/orElseRaw`、`WindowSpec.partitionByRaw/orderByRaw/frameRaw` |
 
-#### 基本条件
+值永远参数绑定（包括 Raw 表达式中的 `?`），LIKE 值自动转义，JSON 路径与键参数绑定。
 
-```java
-builder
-    .eq("status", 1)                    // status = ?
-    .ne("deleted", 1)                   // deleted != ?
-    .gt("age", 18)                      // age > ?
-    .gte("score", 60)                   // score >= ?
-    .lt("price", 100)                   // price < ?
-    .lte("stock", 10)                   // stock <= ?
-    .like("name", "张")                 // name LIKE ?  (自动添加 %)
-    .isNull("deleted_at")               // deleted_at IS NULL
-    .isNotNull("email")                 // email IS NOT NULL
-    .in("category_id", Arrays.asList(1, 2, 3))  // category_id IN (?, ?, ?)
-    .notIn("status", Arrays.asList(0, -1));     // status NOT IN (?, ?)
-```
-
-#### 条件方法（If 系列）
-
-只有在条件满足时才添加到 WHERE 子句：
-
-```java
-String name = "张三";
-Integer age = null;
-String email = "";
-
-builder
-    .eqIfNotNull("name", name)      // name 不为 null，添加条件
-    .gtIfNotNull("age", age)        // age 为 null，不添加
-    .likeIfNotBlank("email", email) // email 为空串，不添加
-    .eqIf(status == 1, "type", "VIP");  // 自定义条件判断
-```
-
-#### BETWEEN 条件
-
-```java
-builder
-    .between("age", 18, 65)         // age BETWEEN ? AND ?
-    .notBetween("price", 0, 10);    // price NOT BETWEEN ? AND ?
-```
-
-#### 自定义条件
-
-```java
-builder
-    .where("age > ? AND age < ?", 18, 65)
-    .where("DATE(created_at) = ?", "2024-01-01")
-    .whereIf(needFilter, "status = ?", 1);  // 条件为真才添加
-```
-
-#### 逻辑组合（AND/OR）
-
-```java
-// 默认是 AND 连接
-builder
-    .eq("status", 1)
-    .gt("age", 18)
-    .like("name", "张");
-// WHERE status = ? AND (age > ?) AND (name LIKE ?)
-
-// 使用 OR 连接
-builder
-    .eq("status", 1)
-    .or()  // 切换到 OR 模式
-    .eq("level", "VIP")
-    .like("email", "@vip.com");
-// WHERE status = ? OR (level = ?) OR (email LIKE ?)
-
-// 混合使用（需要注意逻辑）
-builder
-    .eq("status", 1)
-    .and()  // 显式指定 AND
-    .gt("age", 18)
-    .or()   // 切换到 OR
-    .eq("level", "VIP");
-```
-
-### 高级特性
-
-#### GROUP BY ALL（PostgreSQL 17+）
-
-PostgreSQL 17 引入的便捷语法，自动将 SELECT 中的非聚合列添加到 GROUP BY：
-
-```java
-// 需要 PostgreSQL 17+ 方言
-PostgreSQLDialect pg17 = new PostgreSQLDialect(
-    DatabaseMetaDataMocks.createPostgreSQL(17),
-    new CamelNamingConversition()
-);
-
-SelectSqlBuilder builder = SelectSqlBuilder.create(pg17, "sales")
-    .column("region", "product", "COUNT(*) AS count", "SUM(amount) AS total")
-    .gt("amount", 100)
-    .groupByAll()  // 自动 GROUP BY region, product
-    .orderByDesc("total");
-```
-
-#### WITH 子句（CTE）
-
-```java
-// 创建 CTE
-SelectSqlBuilder cte = SelectSqlBuilder.create(dialect, "orders")
-    .column("user_id", "COUNT(*) AS order_count")
-    .eq("status", "completed")
-    .groupBy("user_id");
-
-// 使用 CTE
-SelectSqlBuilder mainQuery = SelectSqlBuilder.create(dialect, "users", "u")
-    .with("user_orders", cte)
-    .column("u.name", "uo.order_count")
-    .innerJoin("user_orders", "uo", "u.id = uo.user_id")
-    .gt("uo.order_count", 10);
-```
-
-#### 分页查询
-
-```java
-// LIMIT + OFFSET
-builder.limit(20).offset(40);  // 跳过40条，取20条
-
-// 直接使用页码
-builder.limitPage(3, 20);  // 第3页，每页20条（等同于 LIMIT 20 OFFSET 40）
-```
-
-#### COUNT 查询
-
-```java
-SelectSqlBuilder builder = SelectSqlBuilder.create(dialect, "users")
-    .column("id", "name")
-    .eq("status", 1)
-    .gt("age", 18);
-
-// 获取 COUNT SQL（自动去除 ORDER BY 和 LIMIT）
-String countSql = builder.getCountSql();
-// SELECT count(1) AS cnt FROM users WHERE status = ? AND (age > ?)
-```
-
-#### 类型转换（Type Cast）
-
-不同数据库有不同的类型转换语法，方言会自动处理：
-
-```java
-// MySQL: CAST(column AS type)
-builder.column("CAST(price AS DECIMAL(10,2))");
-
-// PostgreSQL: column::type
-builder.column("price::NUMERIC(10,2)");
-
-// 使用方言方法（推荐）
-String castExpr = dialect.typeCast("price", "DECIMAL(10,2)");
-builder.column(castExpr + " AS formatted_price");
-```
+单条语句的绑定参数超过方言上限（默认 65535）时，`build()` 会提前抛出异常。PostgreSQL 的 `?` 运算符（如 jsonb 键存在）请写成 `??`。
 
 ---
 
-## 🎨 方言系统
+## 🎨 方言
 
-方言（Dialect）是适配不同数据库的核心机制，负责处理：
+| 能力 | MySQL | MariaDB | PostgreSQL |
+|---|---|---|---|
+| 分页 | `LIMIT n OFFSET m`（只有 OFFSET 时使用最大 LIMIT） | 同 MySQL | `LIMIT n OFFSET m` / `OFFSET m` |
+| `typeCast(expr, type)` | `CAST(expr AS type)` | 同 MySQL | `expr::type` |
+| 正则 | `REGEXP` | `REGEXP` | `~` |
+| `NULLS FIRST/LAST` | 以 `col IS NULL` 排序模拟 | 同 MySQL | 原生 |
+| WITH（CTE） | 8.0+ | 10.2+ | ✅ |
+| FULL JOIN | ❌ | ❌ | ✅ |
+| 多表更新 | `UPDATE ... JOIN` | `UPDATE ... JOIN` | `UPDATE ... FROM` |
+| Upsert | `ON DUPLICATE KEY UPDATE` | 同 MySQL | `ON CONFLICT ... DO UPDATE / DO NOTHING` |
+| INSERT 中的 WITH | `INSERT INTO t (...) WITH ... SELECT` | 同 MySQL | `WITH ... INSERT` |
+| ARRAY 值 `setArray` | ❌ | ❌ | ✅ |
+| RETURNING | ❌ | ❌（仅 INSERT/DELETE 支持，统一不启用） | ✅ |
+| UPDATE/DELETE LIMIT | ✅ | ✅ | ❌ |
+| 行锁 | `FOR UPDATE`；8.0+ `NOWAIT` / `SKIP LOCKED` / `FOR SHARE` | 共享锁 `LOCK IN SHARE MODE`；10.3+ `NOWAIT`，10.6+ `SKIP LOCKED` | 全部支持 |
+| JSON 写入值 | `CAST(? AS JSON)` | `JSON_EXTRACT(?, '$')` | `?::jsonb` |
+| 序列 | ❌ | 10.3+ `NEXTVAL(seq)` | `nextval('seq')` |
+| 版本特性 | — | — | 12+ CTE 物化提示，13+ `gen_random_uuid()`，18+ `uuidv7()`，19+ `GROUP BY ALL` |
 
-1. **SQL 语法差异** - 如类型转换、LIMIT/OFFSET 语法等
-2. **命名转换** - 驼峰与下划线命名自动转换
-3. **特性支持** - 如 PostgreSQL 的 RETURNING、MySQL 的 ON DUPLICATE KEY 等
+`Dialect.fromConnection` 能识别通过 MySQL 驱动连接的 MariaDB（版本串形如 `5.5.5-10.6.12-MariaDB`）。
 
-### 内置方言
+标识符引用：`dialect.quoteIdentifier("t.user")` → `` `t`.`user` `` / `"t"."user"`，会转义内嵌引号。
 
-#### MySQL 方言
+### 命名转换
 
-```java
-import cn.dinodev.sql.dialect.MysqlDialect;
-import cn.dinodev.sql.naming.CamelNamingConversition;
-
-Dialect mysql = new MysqlDialect(null, new CamelNamingConversition());
-```
-
-**特性：**
-- 支持 `LIMIT offset, count` 语法
-- 支持 JOIN 更新
-- 类型转换使用 `CAST(expr AS type)`
-
-#### PostgreSQL 方言
-
-```java
-import cn.dinodev.sql.dialect.PostgreSQLDialect;
-import cn.dinodev.sql.naming.SnakeNamingConversition;
-
-Dialect postgres = new PostgreSQLDialect(metaData, new SnakeNamingConversition());
-```
-
-**特性：**
-- 支持 `LIMIT count OFFSET offset` 语法
-- 支持 FROM 子句更新
-- 类型转换使用 `expr::type`
-- PostgreSQL 17+ 支持 `GROUP BY ALL`
-
-### 命名转换策略
-
-#### 驼峰命名（CamelNamingConversition）
-
-Java 代码中的字段名保持驼峰风格，不做转换：
+构建器**不会**自动转换列名（列参数可能是任意表达式），需要时显式调用：
 
 ```java
-NamingConversition camel = new CamelNamingConversition();
-camel.columnName("userName");  // userName
-camel.tableName("userOrders"); // userOrders
+NamingConversion naming = dialect.namingConversion();
+builder.eq(naming.convertColumnName("userName"), "张三");   // Snake: user_name = ?
 ```
 
-#### 下划线命名（SnakeNamingConversition）
-
-自动将驼峰转换为下划线风格：
-
-```java
-NamingConversition snake = new SnakeNamingConversition();
-snake.columnName("userName");  // user_name
-snake.tableName("userOrders"); // user_orders
-```
-
----
-
-## 🔧 配置与扩展
-
-### 自定义方言
-
-如需支持其他数据库，实现 `Dialect` 接口：
-
-```java
-public class OracleDialect implements Dialect {
-    private final NamingConversition naming;
-    
-    public OracleDialect(DatabaseMetaData metaData, NamingConversition naming) {
-        this.naming = naming;
-    }
-    
-    @Override
-    public String columnName(String name) {
-        return naming.columnName(name);
-    }
-    
-    @Override
-    public String tableName(String name) {
-        return naming.tableName(name);
-    }
-    
-    @Override
-    public String typeCast(String column, String type) {
-        return "CAST(" + column + " AS " + type + ")";
-    }
-    
-    // 实现其他接口方法...
-}
-```
-
-### 自定义命名策略
-
-实现 `NamingConversition` 接口：
-
-```java
-public class CustomNamingConversition implements NamingConversition {
-    @Override
-    public String columnName(String name) {
-        // 自定义列名转换逻辑
-        return name.toUpperCase();
-    }
-    
-    @Override
-    public String tableName(String name) {
-        // 自定义表名转换逻辑
-        return "tbl_" + name;
-    }
-}
-```
+| 实现 | 示例 |
+|---|---|
+| `NamingConversion.ofSnake()` | `userName` → `user_name` |
+| `NamingConversion.ofCamel()` | `user_name` → `userName` |
+| `NamingConversion.ofNop()` | 不转换 |
 
 ---
 
 ## 🧪 测试
 
-项目使用 JUnit 5 + JaCoCo 进行测试和覆盖率统计。
-
-### 运行测试
-
 ```bash
-# 运行全部测试
-mvn test
-
-# 运行指定测试类
-mvn test -Dtest=SelectSqlBuilderTest
-
-# 生成覆盖率报告
-mvn clean test jacoco:report
+mvn -B clean verify                       # 测试 + JaCoCo（整体行覆盖率 ≥ 90%）
+mvn test -Dtest=SelectSqlBuilderTest      # 单个测试类
 ```
-
-覆盖率报告生成在 `target/site/jacoco/index.html`。
-
-### 测试工具类
-
-项目提供了测试辅助工具：
-
-```java
-import static cn.dinodev.sql.testutil.SqlTestHelper.*;
-
-// 断言 SQL 语句
-assertSql(builder, "测试描述", "期望的SQL");
-
-// 断言 SQL 和参数
-assertSqlWithParams(builder, "测试描述", "期望的SQL", new Object[]{参数1, 参数2});
-```
-
----
-
-## 📚 API 文档
-
-生成 Javadoc：
-
-```bash
-mvn javadoc:javadoc
-```
-
-文档生成在 `target/reports/apidocs/`。
 
 ---
 
 ## 🤝 贡献指南
 
-欢迎各种形式的贡献！
-
-### 贡献方式
-
-1. **报告问题** - 在 [Issues](https://github.com/dino-proj/dino-sql-builder/issues) 中提交 Bug 或功能建议
-2. **提交代码** - Fork 项目，提交 Pull Request
-3. **完善文档** - 改进 README、Javadoc 或示例代码
-4. **分享经验** - 在博客或社区分享使用心得
-
-### 开发流程
-
-1. Fork 本仓库
-2. 创建特性分支：`git checkout -b feature/amazing-feature`
-3. 提交代码：`git commit -m 'Add amazing feature'`
-4. 推送分支：`git push origin feature/amazing-feature`
-5. 提交 Pull Request
-
-### 代码规范
-
-- 遵循 Java 17+ 标准
-- 保持代码简洁，方法不超过 50 行
-- 添加完整的 Javadoc 注释
-- 编写单元测试，覆盖率不低于 80%
-- 所有测试必须通过
+欢迎提交 [Issue](https://github.com/dino-proj/dino-sql-builder/issues) 与 Pull Request。开发约定见 [AGENTS.md](./AGENTS.md)。
 
 ---
 
 ## 📝 更新日志
 
-### v2.1 (2024-01-04)
+### v4.0
 
-- ✨ 新增 PostgreSQL 17+ `GROUP BY ALL` 支持
-- 🔧 优化 WHERE 条件构建逻辑
-- 📖 完善文档和示例
-- 🐛 修复已知问题
+全新的 API 与实现，与 3.x 不兼容，升级说明见 [MIGRATION.md](./MIGRATION.md)。
 
-### v2.0 (2024-12-01)
+- **一致性**：`build()` 返回不可变 `SqlFragment`，SQL 与参数同一次渲染生成；子查询统一延迟求值
+- **安全**：空 `IN` 为 `1 = 0`；`eq(null)` 为 `IS NULL`；无 WHERE 的 UPDATE/DELETE 默认拒绝；原始表达式校验占位符数量；
+  LIKE 自动转义；按列名排序的方法校验标识符；JSON 路径参数化；标识符引用转义；绑定参数上限检查；内部状态不再公开
+- **新功能**：MariaDB 方言、JOIN ON 参数绑定、批量 `values`、`INSERT ... SELECT`、Upsert、`RETURNING`、UPDATE/DELETE `LIMIT`、行锁、`CaseWhen`、
+  `WindowSpec`、子查询 JOIN、`anyOf/allOf`、`scope/scopeEq`、`when(...)`、`notBetween`、`buildCount()`
+- **修复**：只有 OFFSET 时被忽略、`USING` / `NATURAL JOIN` 语法错误、MySQL 不支持 `NULLS FIRST/LAST`、
+  HAVING / 原始表达式优先级、JSON 链式参数错位、数值以 `double.toString` 拼接、命名缓存非线程安全等
+- **工程化**：插件版本固定、`Automatic-Module-Name: cn.dinodev.sql`、doclint、PR CI（JDK 17 / 21）
 
-- 🎉 全新重构的 API 设计
-- ✨ 增强的子句支持（WITH、UNION、HAVING 等）
-- 🌐 改进的方言系统
-- 🧪 完善的测试覆盖
+### v3.1
+
+- `between` 支持 Supplier 提供的数组
+
+### v3.0
+
+- 基于 clause 接口的全新构建器实现
 
 ---
 

@@ -3,69 +3,123 @@
 
 package cn.dinodev.sql.builder;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Objects;
 
 import cn.dinodev.sql.SqlBuilder;
-import cn.dinodev.sql.builder.clause.WhereClause;
-import cn.dinodev.sql.builder.clause.WithClause;
-import cn.dinodev.sql.builder.clause.wheres.WhereClauseSupport;
+import cn.dinodev.sql.SqlFragment;
 import cn.dinodev.sql.dialect.Dialect;
-import cn.dinodev.sql.utils.SqlBuilderUtils;
 
 /**
- * SQL DELETE语句构建器。
+ * DELETE 语句构建器，支持 WITH、WHERE、RETURNING（PostgreSQL）与 LIMIT（MySQL）。
  * <p>
- * 用于构建 DELETE SQL 语句的 Builder 类，支持 WHERE 条件等子句。
+ * <b>安全护栏</b>：没有 WHERE 条件（{@code scope} 不计入）时 {@link #build()} 抛出 {@link IllegalStateException}，
+ * 确需全表删除请调用 {@link #allowFullTable()}。
  *
  * @author Cody Lu
  * @since 2022-03-07
  */
-
-public final class DeleteSqlBuilder implements SqlBuilder, WhereClause<DeleteSqlBuilder>, WithClause<DeleteSqlBuilder> {
+public final class DeleteSqlBuilder implements SqlBuilder, WithClause<DeleteSqlBuilder>,
+    WhereClause<DeleteSqlBuilder> {
 
   private final Dialect dialect;
-  private final List<String> tables = new ArrayList<>();
+  private final String table;
+  private final WithState with = new WithState();
+  private final ConditionList where = new ConditionList();
+  private final Returning returning = new Returning();
+  private boolean allowFullTable;
+  private int limit;
 
-  private final WhereClauseSupport.InnerWhereHolder whereHolder = new WhereClauseSupport.InnerWhereHolder();
-  private final WithClause.InnerWithHolder withHolder = new WithClause.InnerWithHolder();
+  private DeleteSqlBuilder(final Dialect dialect, final String table) {
+    this.dialect = Objects.requireNonNull(dialect, "dialect");
+    this.table = table;
+  }
 
   /**
-   * 根据表名创建DeleteSqlBuilder实例, 如下写法都是合法的：
-   * <p>- <code>"table1"</code>
-   * <p>- <code>"table1 as t1"</code>
+   * {@code DELETE FROM table}
    *
+   * @param dialect 方言
    * @param table 表名
-   * @return DeleteSqlBuilder实例
+   * @return 构建器
    */
   public static DeleteSqlBuilder create(final Dialect dialect, final String table) {
-    final DeleteSqlBuilder builder = new DeleteSqlBuilder(dialect);
-    builder.tables.add(table);
-    return builder;
+    return new DeleteSqlBuilder(dialect, Conditions.table(dialect, table, null));
   }
 
   /**
-   * 创建 DeleteSqlBuilder 实例并设置表名和别名。
-   * <p>生成的 SQL 片段为：table AS alias。
+   * {@code DELETE FROM table AS alias}
    *
+   * @param dialect 方言
    * @param table 表名
-   * @param alias 表别名
-   * @return DeleteSqlBuilder 实例
+   * @param alias 别名
+   * @return 构建器
    */
   public static DeleteSqlBuilder create(final Dialect dialect, final String table, final String alias) {
-    final DeleteSqlBuilder builder = new DeleteSqlBuilder(dialect);
-    builder.tables.add(table + " AS " + alias);
-    return builder;
+    return new DeleteSqlBuilder(dialect, Conditions.table(dialect, table, alias));
   }
 
   /**
-   * 私有构造函数，防止直接实例化。
+   * 显式允许没有 WHERE 条件的全表删除。
+   *
+   * @return 构建器本身
    */
-  private DeleteSqlBuilder(final Dialect dialect) {
-    this.dialect = dialect;
+  public DeleteSqlBuilder allowFullTable() {
+    this.allowFullTable = true;
+    return this;
   }
 
-  // ==================== ClauseSupport 实现 ====================
+  /**
+   * 限制删除行数（MySQL）。
+   *
+   * @param limit 行数，必须大于 0
+   * @return 构建器本身
+   * @throws UnsupportedOperationException 方言不支持时抛出
+   */
+  public DeleteSqlBuilder limit(final int limit) {
+    if (!dialect.supportsUpdateDeleteLimit()) {
+      throw new UnsupportedOperationException(dialect.getDialectName() + " does not support DELETE ... LIMIT");
+    }
+    this.limit = Builders.requireLimit(limit);
+    return this;
+  }
+
+  /**
+   * {@code RETURNING columns}（PostgreSQL）。
+   *
+   * @param columns 返回列
+   * @return 构建器本身
+   */
+  public DeleteSqlBuilder returning(final String... columns) {
+    returning.add(dialect, columns);
+    return this;
+  }
+
+  /**
+   * 生成 DELETE SQL。
+   *
+   * @return SQL 与参数
+   * @throws IllegalStateException 没有 WHERE 且未调用 {@link #allowFullTable()}
+   */
+  @Override
+  public SqlFragment build() {
+    if (!where.hasConditions() && !allowFullTable) {
+      throw new IllegalStateException(
+          "DELETE without WHERE is not allowed; call allowFullTable() to delete all rows explicitly");
+    }
+    final SqlBuffer out = new SqlBuffer();
+    with.render(out);
+    out.append("DELETE FROM ").append(table);
+    where.render(out, " WHERE ");
+    if (limit > 0) {
+      out.append(" LIMIT ").append(String.valueOf(limit));
+    }
+    returning.render(out);
+    return out.toFragment(dialect);
+  }
+
+  @Override
+  public String toString() {
+    return Builders.describe(this);
+  }
 
   @Override
   public DeleteSqlBuilder self() {
@@ -77,83 +131,13 @@ public final class DeleteSqlBuilder implements SqlBuilder, WhereClause<DeleteSql
     return dialect;
   }
 
-  // ==================== WhereClauseSupport 实现 ====================
-
   @Override
-  public WhereClauseSupport.InnerWhereHolder innerWhereHolder() {
-    return whereHolder;
-  }
-
-  // ==================== WithClause 实现 ====================
-
-  @Override
-  public InnerWithHolder innerWithHolder() {
-    return withHolder;
-  }
-
-  // ==================== SqlBuilder 实现 ====================
-
-  /**
-   * 构建最终的 DELETE SQL 语句。
-   *
-   * @return 构建好的 DELETE SQL 语句字符串
-   */
-  @Override
-  public String getSql() {
-    final StringBuilder sql = new StringBuilder(128);
-
-    // WITH 子句
-    withHolder.appendSql(sql);
-
-    // DELETE FROM 子句
-    sql.append("DELETE FROM ");
-    SqlBuilderUtils.appendList(sql, tables, "", ", ");
-
-    // WHERE 子句
-    whereHolder.appendSql(sql);
-
-    return sql.toString();
-  }
-
-  /**
-   * 获取所有参数值数组。
-   *
-   * @return 参数值数组
-   */
-  @Override
-  public Object[] getParams() {
-    final List<Object> allParams = new ArrayList<>();
-
-    // WITH 参数
-    withHolder.appendParams(allParams);
-
-    // WHERE 参数
-    whereHolder.appendParams(allParams);
-
-    return allParams.toArray();
-  }
-
-  /**
-   * 返回当前构建的 SQL 字符串。
-   *
-   * @return 构建好的 SQL 字符串
-   */
-  @Override
-  public String toString() {
-    return this.getSql();
+  public WithState withState() {
+    return with;
   }
 
   @Override
-  public int getParamCount() {
-    int count = 0;
-
-    // WITH 参数
-    count += withHolder.getParamsCount();
-
-    // WHERE 参数
-    count += whereHolder.getParamsCount();
-
-    return count;
+  public ConditionList whereState() {
+    return where;
   }
-
 }
